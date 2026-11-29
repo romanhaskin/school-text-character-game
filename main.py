@@ -30,22 +30,19 @@ def parse_arguments(tokens):
 
 def main():
 
-    tokens = parse_arguments(sys.argv[1:])
+    args, opts = parse_arguments(sys.argv[1:])
 
-    args, quargs = tokens
+    data = DataManager()
+    web = WebWorker()
 
-    mode = args[0] if args else None
+    def build(console):
+        return Commands.shell(characterWorker.CharacterShell, console, data, web, "game")
 
-    while True:
-        if mode == "game":  
-            worker = characterWorker.CharacterShell
-            break
-        else:
-            mode = input("please choose an operating mode: <game>")
+    if not (opts.get("--cli") or opts.get("-cli")):
+        from GUI.app import run_gui
+        sys.exit(run_gui(build, data))
 
-    s = Commands.shell(worker, Console(), DataManager(), WebWorker(), mode)
-    s.run()
+    build(Console()).run()
 
-           
 if __name__ == "__main__":
     main()

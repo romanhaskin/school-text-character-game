@@ -2,9 +2,9 @@
 
 ## Overview
 
-A Python command-line application with a single operating mode, `game`
-(`python main.py game`): create characters, items and abilities; fight, heal,
-equip. If no mode is given, `main.py` prompts for one.
+A Python application with a single operating mode, `game`: create characters,
+items and abilities; attack, heal, equip. It runs in a PyQt6 window by default
+(`python main.py`) or as a terminal REPL with `python main.py --cli`.
 
 The mode runs inside an interactive shell that provides saving, loading, undo,
 step history and HTTP fetching.
@@ -13,6 +13,10 @@ step history and HTTP fetching.
 
 ```
             ┌────────────────────────────────────────────┐
+            │ GUI      PyQt6 window, QtConsole (optional)│
+            └───────────────┬────────────────────────────┘
+                            │ depends on
+            ┌───────────────▼────────────────────────────┐
  main.py →  │ CLI      shell loop, undo history, console │
             └───────────────┬────────────────────────────┘
                             │ depends on
@@ -25,20 +29,22 @@ step history and HTTP fetching.
             └────────────────────────────────────────────┘
 ```
 
-`Core` knows nothing about `Infra` or `CLI`.
+`Core` knows nothing about `Infra`, `CLI` or `GUI`. `GUI` only talks to the shell
+through the console interface; the shell and workers are unaware of Qt.
 Domain events (`Core/events.py`) let `Core` report what happened without
 printing, so formatting stays in `Infra`.
 
-Workers do not import `CLI.Presenter`. `main.py` creates the `Console`, passes
+Workers do not import `CLI.Presenter`. `main.py` supplies the `Console` (or `QtConsole`), passes
 it to `shell`, and the shell injects it into the active worker (see Key Contracts).
 
 ## Components
 
 ### Entry point — `main.py`
 - `parse_arguments(tokens)` splits argv into positional args and `-flag [value]` options.
-- `main()` resolves the mode (`game`, re-prompting on invalid input),
-  then builds `shell(worker_class, Console(), DataManager(), WebWorker(), mode)`
-  and runs it. It is the composition root: all collaborators are created here.
+- `main()` parses options, creates `DataManager` and `WebWorker`, and defines
+  `build(console)`, which returns `shell(CharacterShell, console, data, web, "game")`.
+  Unless `--cli` is given it calls `GUI.app.run_gui(build, data)`; otherwise it
+  runs `build(Console())` in the terminal. It is the composition root.
 
 ### CLI layer
 **`Commands.shell`** — the REPL.
@@ -62,6 +68,35 @@ it to `shell`, and the shell injects it into the active worker (see Key Contract
 
 **`Presenter.Console`** — thin I/O wrapper (`console_log`, `get_str`, `get_int`),
 making output replaceable in tests. Used by `shell` and, through it, by workers.
+
+### GUI layer (`GUI/`)
+Optional front end, imported lazily by `main.py` so `--cli` needs no PyQt6.
+
+**`app.run_gui(build_shell, data_manager)`** — creates the `QApplication` and a
+`QtConsole`, builds the shell with `build_shell(console)`, shows `MainWindow`
+and runs the Qt event loop.
+
+**`qt_console.QtConsole`** — Qt implementation of the `Console` interface
+(`console_log`, `get_str`, `get_int`), so the shell and workers run unchanged.
+- The shell runs in a worker thread (`ShellThread`) and blocks in
+  `get_str`/`get_int` on a queue until the window calls `submit()`.
+- Output goes back to the window through signals, delivered on the main thread:
+  `logged(str)` (output line), `waiting(str)` (shell is asking for input; payload
+  is the prompt), `echoed(str)` (a submitted line, shown in the output).
+- `MAIN_PROMPT = ">"` is the shell's top-level prompt; any other prompt means a
+  sub-dialogue is in progress.
+- `close()` unblocks the shell with `EOFError` so the thread can end on exit.
+
+**`window.MainWindow`**
+- Left: read-only output (`QPlainTextEdit`, 5000-line cap) and an input row — a
+  static prompt label (`>` or the current prompt, outside the input box) next to
+  a `QLineEdit`. Enter submits through `QtConsole.submit`.
+- Right: saves panel — an editable combo of `*.json` saves found in
+  `DataManager.base_dir`, plus Save, Load and Refresh buttons. Save/Load inject
+  the `save <name>` / `load local <name>` lines into the shell and are enabled
+  only while the shell waits at `MAIN_PROMPT`; the list refreshes then.
+- Closing the window calls `console.close()` and waits for the shell thread;
+  when the shell exits (`exit`/`quit`), the window closes.
 
 ### Core layer
 **`character.py`**
@@ -103,7 +138,7 @@ them through `characterEvents.format_event` to `self.console`.
 - `COMMANDS: dict[str, Callable[[list[str]], None]]`
 - `to_dict() -> dict` and `@classmethod from_dict(data) -> Self`
 - a constructor callable without arguments, with an optional `console` parameter
-- a `console` attribute (`console_log`, `get_str`, `get_int`), assigned by the
+- a `console` attribute (`console_log`, `get_str`, `get_int`; `Console` or `QtConsole`), assigned by the
   shell via `_adopt`; workers use `self.console` for all input and output
 
 This single protocol powers save/load and undo, and is the
@@ -112,7 +147,7 @@ extension point for adding a new mode.
 ## Data Flow
 
 ```
-user input ─► shell._read ─► shlex.split ─► _resolve(command)
+user input ─► (GUI: QLineEdit ─► QtConsole.submit ─► queue) ─► shell._read ─► shlex.split ─► _resolve(command)
                                    │
               meta command? ───────┤──► handler(args)
                                    │
@@ -133,4 +168,5 @@ user input ─► shell._read ─► shlex.split ─► _resolve(command)
 | Observer  | `Core/events.py` (`EventEmitter`)                 |
 | Strategy  | `Core/character.py` (`AbilityEffect` subclasses)  |
 | Facade    | `Infra/WebApi/WebWorker.py`                       |
+| Adapter  | `GUI/qt_console.py` (`QtConsole` implements the `Console` interface) |
 | Dependency injection | `main.py` → `shell`, `WebWorker`; `shell` → worker `console` |
